@@ -1,0 +1,6 @@
+streamlit
+pandas
+numpy
+pyserial
+pulp
+plotly
