@@ -1,15 +1,43 @@
-import streamlit as st
-from hardware.data_models import HardwareState
+"""
+Streamlit dashboard UI components for connection controls, telemetry cards,
+MILP results, validation status, sensor health, and scenario controls.
+"""
 
-def render_sidebar(available_ports, connect_cb, disconnect_cb):
+from typing import Optional
+import streamlit as st
+
+from config.config import (
+    DEFAULT_BATTERY_CAPACITY_KWH,
+    DEFAULT_GRID_EXPORT_MAX_KW,
+    DEFAULT_GRID_IMPORT_MAX_KW,
+    DEFAULT_MAX_CHARGE_KW,
+    DEFAULT_MAX_DISCHARGE_KW,
+    DEFAULT_P2P_MAX_POWER_KW,
+    SOC_MAX,
+    SOC_MIN_OPERATIONAL,
+    SOC_TARGET,
+    EVConfig,
+    SystemConfig,
+)
+from hardware.arduino_protocol import ArduinoProtocol
+from hardware.data_models import HardwareState
+from optimizer.milp_optimizer import OptimizationResult
+
+
+def render_sidebar(available_ports, connect_cb, disconnect_cb, mode_change_cb=None):
     st.sidebar.title("SYSTEM")
-    
-    # Connection Mode
-    mode = st.sidebar.radio("Operation Mode", ["HARDWARE", "SIMULATION"])
-    
+
+    mode = st.sidebar.radio("Operation Mode", ["SIMULATION", "HARDWARE"], key="op_mode_radio")
+    if mode_change_cb is not None:
+        mode_change_cb(mode)
+
     if mode == "HARDWARE":
         st.sidebar.subheader("Hardware Connection")
-        selected_port = st.sidebar.selectbox("Serial Port", available_ports)
+        if available_ports:
+            selected_port = st.sidebar.selectbox("Serial Port", available_ports)
+        else:
+            selected_port = st.sidebar.text_input("Serial Port (manual)", value="")
+            st.sidebar.caption("No serial ports detected (or pyserial unavailable).")
         col1, col2 = st.sidebar.columns(2)
         if col1.button("CONNECT"):
             connect_cb(selected_port, False)
@@ -22,118 +50,250 @@ def render_sidebar(available_ports, connect_cb, disconnect_cb):
             connect_cb(None, True)
         if col2.button("STOP SIM"):
             disconnect_cb()
-            
+
     st.sidebar.markdown("---")
     st.sidebar.subheader("CONTROL SOURCE")
-    control_mode = st.sidebar.radio("Control", ["AUTO / AI OPTIMIZATION", "LOCAL FALLBACK", "MANUAL DEMO"])
-    
-    st.sidebar.markdown("---")
-    st.sidebar.subheader("GRID CONDITION")
-    grid_cond = st.sidebar.selectbox("Grid", ["OFFPEAK", "NORMAL", "PEAK"])
-    
-    return mode, control_mode, grid_cond
+    control_mode = st.sidebar.radio("Control", ["AUTO / MILP OPTIMIZATION", "LOCAL FALLBACK", "MANUAL DEMO"])
 
-def render_top_status(state: HardwareState, optimizer_status: str, control_mode: str):
-    st.markdown("### AI P2P + V2G ENERGY MANAGEMENT SYSTEM")
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Hardware", "CONNECTED" if state.connected else "DISCONNECTED")
-    col2.metric("Optimizer", optimizer_status)
-    col3.metric("Grid Condition", state.grid_condition)
-    col4.metric("Control Mode", control_mode)
-    
+    st.sidebar.markdown("---")
+    st.sidebar.subheader("GRID CONDITION (t=0)")
+    grid_cond = st.sidebar.selectbox("Grid", ["OFFPEAK", "NORMAL", "PEAK"], index=1)
+
+    with st.sidebar.expander("MILP Fleet Configuration"):
+        ev1_cap = st.number_input("EV1 Capacity (kWh)", min_value=5.0, max_value=200.0, value=DEFAULT_BATTERY_CAPACITY_KWH, step=5.0)
+        ev1_target = st.slider("EV1 Target SOC (%)", SOC_MIN_OPERATIONAL, SOC_MAX, SOC_TARGET, step=1.0)
+        ev1_dep = st.slider("EV1 Departure Hour", 1.0, 24.0, 8.0, step=1.0)
+        ev2_cap = st.number_input("EV2 Capacity (kWh)", min_value=5.0, max_value=200.0, value=DEFAULT_BATTERY_CAPACITY_KWH, step=5.0)
+        ev2_target = st.slider("EV2 Target SOC (%)", SOC_MIN_OPERATIONAL, SOC_MAX, SOC_TARGET, step=1.0)
+        ev2_dep = st.slider("EV2 Departure Hour", 1.0, 24.0, 8.0, step=1.0)
+        grid_imp_max = st.number_input("Grid Import Limit (kW)", min_value=1.0, max_value=100.0, value=DEFAULT_GRID_IMPORT_MAX_KW, step=1.0)
+        grid_exp_max = st.number_input("Grid Export Limit (kW)", min_value=0.0, max_value=100.0, value=DEFAULT_GRID_EXPORT_MAX_KW, step=1.0)
+        p2p_max = st.number_input("P2P Power Limit (kW)", min_value=0.0, max_value=50.0, value=DEFAULT_P2P_MAX_POWER_KW, step=1.0)
+
+        sys_cfg = SystemConfig(
+            grid_import_max_kw=float(grid_imp_max),
+            grid_export_max_kw=float(grid_exp_max),
+            p2p_max_power_kw=float(p2p_max),
+            evs=[
+                EVConfig(
+                    ev_id="EV1",
+                    battery_capacity_kwh=float(ev1_cap),
+                    target_soc_pct=float(ev1_target),
+                    max_charge_kw=DEFAULT_MAX_CHARGE_KW,
+                    max_discharge_kw=DEFAULT_MAX_DISCHARGE_KW,
+                    arrival_hour=0.0,
+                    departure_hour=float(ev1_dep),
+                ),
+                EVConfig(
+                    ev_id="EV2",
+                    battery_capacity_kwh=float(ev2_cap),
+                    target_soc_pct=float(ev2_target),
+                    max_charge_kw=DEFAULT_MAX_CHARGE_KW,
+                    max_discharge_kw=DEFAULT_MAX_DISCHARGE_KW,
+                    arrival_hour=0.0,
+                    departure_hour=float(ev2_dep),
+                ),
+            ],
+        )
+
+    return mode, control_mode, grid_cond, sys_cfg
+
+
+def render_top_status(
+    state: HardwareState,
+    opt_result: Optional[OptimizationResult],
+    control_mode: str,
+    is_hardware_mode: bool,
+) -> None:
+    st.markdown("### P2P + V2G EV ENERGY MANAGEMENT SYSTEM (MILP)")
+
+    if not state.connected:
+        conn_label = "HARDWARE DISCONNECTED" if is_hardware_mode else "SIMULATION STOPPED"
+    elif state.is_simulation:
+        conn_label = "SIMULATION RUNNING"
+    elif state.telemetry_stale:
+        conn_label = "HARDWARE STALE"
+    else:
+        conn_label = "HARDWARE CONNECTED"
+
+    if opt_result is None:
+        opt_label = "READY"
+    elif opt_result.is_feasible_and_valid:
+        opt_label = f"{opt_result.status} (VALID)"
+    else:
+        opt_label = opt_result.status
+
+    ack_label = state.last_ack_status if state.connected else "DISCONNECTED"
+
+    col1, col2, col3, col4, col5 = st.columns(5)
+    col1.metric("System Connection", conn_label)
+    col2.metric("MILP Optimizer", opt_label)
+    col3.metric("Command ACK", ack_label)
+    col4.metric("Grid Condition", state.grid_condition)
+    col5.metric("Control Mode", control_mode)
+
+    if state.emergency_active:
+        st.error(f"EMERGENCY STOP ACTIVE — Fault: {state.fault_code}. All power outputs disabled.")
+    elif state.comm_watchdog_fault:
+        st.error("COMMUNICATION WATCHDOG FAULT — Hardware entered safe standby.")
+    elif state.connected and not state.is_simulation and state.telemetry_stale:
+        st.warning("Hardware telemetry is stale (no recent STATE packet received).")
+    elif state.connection_error:
+        st.warning(f"Connection notice: {state.connection_error}")
+
     st.markdown("---")
-    
-def render_ev_cards(state: HardwareState):
+
+
+def render_sensor_comm_status(state: HardwareState) -> None:
+    """Display sensor health, SOC source honesty, and communication status."""
+    with st.expander("Sensor, Communication & Safety Status", expanded=False):
+        c1, c2, c3, c4 = st.columns(4)
+        c1.write(f"**EV1 SOC Source:** {state.ev1.soc_source}")
+        c1.write(f"**EV1 Sensor Healthy:** {state.ev1.sensor_healthy}")
+        c2.write(f"**EV2 SOC Source:** {state.ev2.soc_source}")
+        c2.write(f"**EV2 Sensor Healthy:** {state.ev2.sensor_healthy}")
+        c3.write(f"**Emergency Active:** {state.emergency_active}")
+        c3.write(f"**Fault Code:** {state.fault_code}")
+        c4.write(f"**Last ACK:** {state.last_ack_status}")
+        c4.write(f"**Bidirectional HW:** {state.hardware_bidirectional_capable}")
+
+
+def render_ev_cards(state: HardwareState) -> None:
     col1, col2 = st.columns(2)
-    
+    source_tag = "Simulated" if state.is_simulation else "Measured/Emulated"
+
     with col1:
-        st.subheader("EV1 Status")
-        st.write(f"**SOC:** {state.ev1.soc:.1f} %")
+        st.subheader(f"EV1 Status ({source_tag})")
+        st.write(f"**SOC ({state.ev1.soc_source}):** {state.ev1.soc:.1f} %")
         st.write(f"**Voltage:** {state.ev1.voltage:.2f} V")
         st.write(f"**Current:** {state.ev1.current:.3f} A")
-        st.write(f"**Power:** {state.ev1.power:.2f} W")
-        st.write(f"**Command:** {state.ev1.command}")
-        st.write(f"**Event State:** {state.ev1.event}")
-        
+        st.write(f"**Power:** {state.ev1.power:.2f} W ({state.ev1.power / 1000.0:+.3f} kW)")
+        st.write(f"**Cumulative Energy:** {state.ev1.energy:.3f} Wh")
+        st.write(f"**Command:** {state.ev1.command} | **Event:** {state.ev1.event}")
+
     with col2:
-        st.subheader("EV2 Status")
-        st.write(f"**SOC:** {state.ev2.soc:.1f} %")
+        st.subheader(f"EV2 Status ({source_tag})")
+        st.write(f"**SOC ({state.ev2.soc_source}):** {state.ev2.soc:.1f} %")
         st.write(f"**Voltage:** {state.ev2.voltage:.2f} V")
         st.write(f"**Current:** {state.ev2.current:.3f} A")
-        st.write(f"**Power:** {state.ev2.power:.2f} W")
-        st.write(f"**Command:** {state.ev2.command}")
-        st.write(f"**Event State:** {state.ev2.event}")
+        st.write(f"**Power:** {state.ev2.power:.2f} W ({state.ev2.power / 1000.0:+.3f} kW)")
+        st.write(f"**Cumulative Energy:** {state.ev2.energy:.3f} Wh")
+        st.write(f"**Command:** {state.ev2.command} | **Event:** {state.ev2.event}")
 
-def render_manual_controls(send_cmd_cb):
-    st.subheader("LIVE HARDWARE DEMONSTRATION (MANUAL)")
+
+def render_manual_controls(send_cmd_cb) -> None:
+    st.subheader("LIVE DEMONSTRATION CONTROLS (MANUAL)")
     st.warning("MANUAL DEMONSTRATION — NOT OPTIMIZED")
-    
+
     col1, col2, col3, col4 = st.columns(4)
     with col1:
-        if st.button("CONNECT EV1"): send_cmd_cb("CONNECT,EV1\n")
-        if st.button("DISCONNECT EV1"): send_cmd_cb("DISCONNECT,EV1\n")
+        if st.button("CONNECT EV1"):
+            send_cmd_cb(ArduinoProtocol.format_connect("EV1"))
+        if st.button("DISCONNECT EV1"):
+            send_cmd_cb(ArduinoProtocol.format_disconnect("EV1"))
     with col2:
-        if st.button("CONNECT EV2"): send_cmd_cb("CONNECT,EV2\n")
-        if st.button("DISCONNECT EV2"): send_cmd_cb("DISCONNECT,EV2\n")
+        if st.button("CONNECT EV2"):
+            send_cmd_cb(ArduinoProtocol.format_connect("EV2"))
+        if st.button("DISCONNECT EV2"):
+            send_cmd_cb(ArduinoProtocol.format_disconnect("EV2"))
     with col3:
-        if st.button("MODE NORMAL"): send_cmd_cb("MODE,NORMAL\n")
-        if st.button("MODE P2P"): send_cmd_cb("MODE,P2P\n")
-        if st.button("MODE V2G"): send_cmd_cb("MODE,V2G\n")
+        if st.button("MODE NORMAL"):
+            send_cmd_cb(ArduinoProtocol.format_mode("NORMAL"))
+        if st.button("MODE P2P"):
+            send_cmd_cb(ArduinoProtocol.format_mode("P2P"))
+        if st.button("MODE V2G"):
+            send_cmd_cb(ArduinoProtocol.format_mode("V2G"))
     with col4:
-        if st.button("RESET"): send_cmd_cb("RESET\n")
-        if st.button("SAFE / EMERGENCY"): send_cmd_cb("SAFE\n")
+        if st.button("RESET"):
+            send_cmd_cb(ArduinoProtocol.format_reset())
+        if st.button("SAFE / EMERGENCY"):
+            send_cmd_cb(ArduinoProtocol.format_safe())
 
-def render_scenario_controls(scenario_engine, send_cmd_cb=None):
+
+def render_scenario_controls(scenario_engine, send_cmd_cb=None, is_hardware_mode: bool = False) -> None:
     st.subheader("ADAPTIVE SCENARIO ENGINE")
-    
-    scenario_type = st.selectbox("Select Scenario", ["NORMAL", "LATE ARRIVAL", "EARLY DEPARTURE", "SOC MISMATCH"])
-    
+
+    options = ["NORMAL", "LATE ARRIVAL", "EARLY DEPARTURE", "SOC MISMATCH"]
+    scenario_type = st.selectbox("Select Scenario", options)
     ev_sel = st.selectbox("Target EV", ["EV1", "EV2"])
-    
+
     if scenario_type == "LATE ARRIVAL":
-        delay = st.slider("Delay (hours)", 1.0, 12.0, 2.0)
-        if st.button("Trigger Late Arrival"):
+        delay = st.slider("Delay (hours)", 0.5, 12.0, 2.0, step=0.5)
+        if st.button("Apply Late Arrival"):
             scenario_engine.set_late_arrival(ev_sel, delay)
-            if send_cmd_cb: send_cmd_cb(f"EVENT,{ev_sel},LATE\n")
-            st.success(f"Triggered LATE ARRIVAL for {ev_sel} (+{delay}h)")
-            
+            if send_cmd_cb:
+                send_cmd_cb(ArduinoProtocol.format_event(ev_sel, "LATE"))
+            st.success(f"Scenario set: LATE ARRIVAL for {ev_sel} (+{delay}h)")
+
     elif scenario_type == "EARLY DEPARTURE":
-        early = st.slider("Early by (hours)", 1.0, 12.0, 2.0)
-        if st.button("Trigger Early Departure"):
+        early = st.slider("Early by (hours)", 0.5, 12.0, 2.0, step=0.5)
+        if st.button("Apply Early Departure"):
             scenario_engine.set_early_departure(ev_sel, early)
-            if send_cmd_cb: send_cmd_cb(f"EVENT,{ev_sel},EARLY\n")
-            st.success(f"Triggered EARLY DEPARTURE for {ev_sel} (-{early}h)")
-            
+            if send_cmd_cb:
+                send_cmd_cb(ArduinoProtocol.format_event(ev_sel, "EARLY"))
+            st.success(f"Scenario set: EARLY DEPARTURE for {ev_sel} (-{early}h)")
+
     elif scenario_type == "SOC MISMATCH":
-        new_soc = st.slider("Actual SOC (%)", 0.0, 100.0, 50.0)
-        if st.button("Trigger SOC Mismatch"):
-            scenario_engine.set_soc_mismatch(ev_sel, new_soc)
-            st.success(f"Triggered SOC MISMATCH for {ev_sel} (Now {new_soc}%)")
-            
+        if is_hardware_mode:
+            st.warning("SOC MISMATCH is a simulation-only scenario and is blocked in Hardware Mode so real sensor telemetry is never overridden.")
+        else:
+            new_soc = st.slider("Simulated Actual SOC (%)", 0.0, 100.0, 50.0, step=1.0)
+            if st.button("Apply SOC Mismatch (Sim Only)"):
+                scenario_engine.set_soc_mismatch(ev_sel, new_soc)
+                st.success(f"Scenario set: SOC MISMATCH for {ev_sel} ({new_soc:.1f}%).")
+
     else:
         if st.button("Set NORMAL"):
             scenario_engine.set_normal()
             if send_cmd_cb:
-                send_cmd_cb("EVENT,EV1,NORMAL\n")
-                send_cmd_cb("EVENT,EV2,NORMAL\n")
-            st.success("Set scenario to NORMAL")
+                send_cmd_cb(ArduinoProtocol.format_event("EV1", "NORMAL"))
+                send_cmd_cb(ArduinoProtocol.format_event("EV2", "NORMAL"))
+            st.success("Scenario set to NORMAL")
 
-def render_ai_optimizer(opt_result):
-    st.subheader("AI / OPTIMIZATION ENGINE")
-    
-    if opt_result:
-        status_color = "green" if opt_result.status == "OPTIMAL" else "red"
-        st.markdown(f"**Status:** :{status_color}[{opt_result.status}]")
-        
-        st.write("### OPTIMAL SCHEDULE")
-        col1, col2, col3, col4 = st.columns(4)
-        col1.metric("EV1 Action", opt_result.ev1_action)
-        col2.metric("EV2 Action", opt_result.ev2_action)
-        col3.metric("P2P Active", "YES" if opt_result.p2p_active else "NO")
-        col4.metric("V2G Active", "YES" if opt_result.v2g_active else "NO")
-        
-        st.info(f"**WHY DID THE EMS MAKE THIS DECISION?**\n\n{opt_result.explanation}")
-    else:
+
+def render_ai_optimizer(opt_result: Optional[OptimizationResult]) -> None:
+    st.subheader("MILP OPTIMIZATION ENGINE")
+
+    if opt_result is None:
         st.markdown("**Status:** READY")
-        st.info("Waiting to run optimization...")
+        st.info("Click 'RUN MILP OPTIMIZER' to solve the time-indexed schedule.")
+        return
 
+    if opt_result.is_feasible_and_valid:
+        st.markdown(f"**Status:** :green[{opt_result.status} — INDEPENDENT VALIDATION PASSED]")
+    elif opt_result.status == "INFEASIBLE":
+        st.markdown(f"**Status:** :red[{opt_result.status}]")
+        st.error(opt_result.explanation)
+        return
+    else:
+        st.markdown(f"**Status:** :red[{opt_result.status}]")
+        st.error(opt_result.explanation)
+        if opt_result.validation_report and not opt_result.validation_report.passed:
+            for err in opt_result.validation_report.errors:
+                st.error(f"Constraint violation: {err}")
+        return
+
+    st.write("### t=0 DISPATCH & HORIZON ECONOMICS")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("EV1 t=0 Command", f"{opt_result.ev1_action} ({opt_result.ev1_requested_power_kw:+.2f} kW)")
+    c2.metric("EV2 t=0 Command", f"{opt_result.ev2_action} ({opt_result.ev2_requested_power_kw:+.2f} kW)")
+    c3.metric("P2P Active (t=0)", "YES" if opt_result.p2p_active else "NO")
+    c4.metric("V2G Active (t=0)", "YES" if opt_result.v2g_active else "NO")
+
+    e1, e2, e3, e4 = st.columns(4)
+    e1.metric("Optimized Cost", f"${opt_result.objective_value:.3f}")
+    e2.metric("Baseline Cost", f"${opt_result.baseline_cost:.3f}" if opt_result.baseline_cost is not None else "N/A")
+    e3.metric(
+        "Cost Savings",
+        f"${opt_result.cost_reduction_abs:.3f} ({opt_result.cost_reduction_pct:.1f}%)"
+        if opt_result.cost_reduction_abs is not None else "N/A",
+    )
+    e4.metric("Energy Residual", f"{opt_result.energy_balance_residual_kwh:.2e} kWh")
+
+    h1, h2, h3, h4 = st.columns(4)
+    h1.metric("Grid Import", f"{opt_result.grid_import_kwh:.2f} kWh (Peak {opt_result.grid_peak_import_kw:.2f} kW)")
+    h2.metric("Grid Export (V2G)", f"{opt_result.grid_export_kwh:.2f} kWh")
+    h3.metric("P2P Transferred", f"{opt_result.p2p_energy_supplied_kwh:.2f} kWh (Rx {opt_result.p2p_energy_received_kwh:.2f} kWh)")
+    h4.metric("Degradation Cost", f"${opt_result.degradation_cost:.3f}")
+
+    st.info(f"**MILP EXPLANATION & VALIDATION:**\n\n{opt_result.explanation}\n\n{opt_result.validation_report.summary()}")
