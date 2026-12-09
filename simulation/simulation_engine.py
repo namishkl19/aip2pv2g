@@ -13,7 +13,7 @@ including charging/discharging efficiencies and P2P link transfer efficiency.
 import copy
 import threading
 import time
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from config.config import (
     DEFAULT_BATTERY_CAPACITY_KWH,
@@ -25,7 +25,11 @@ from config.config import (
     SIM_NOMINAL_VOLTAGE_V,
     SIM_TIME_SCALE,
     SIM_TIMESTEP_S,
+    TARIFF,
+    TARIFF_CATEGORY_EXISTING_PREMISES,
+    TARIFF_EXPORT,
     SystemConfig,
+    get_tod_slot,
 )
 from hardware.arduino_protocol import (
     VALID_EV_COMMANDS,
@@ -66,6 +70,13 @@ class SimulationEngine:
         self._ev2_connected = True
         # Target power magnitude (kW) per EV from optimizer or rating defaults
         self._ev_power_setpoint_kw: Dict[str, float] = {"EV1": 0.0, "EV2": 0.0}
+
+        # Simulation clock and cumulative economic counters (₹)
+        self.sim_elapsed_hours: float = 0.0
+        self.cumulative_grid_import_kwh: float = 0.0
+        self.cumulative_grid_export_kwh: float = 0.0
+        self.cumulative_grid_import_cost_inr: float = 0.0
+        self.cumulative_grid_export_revenue_inr: float = 0.0
 
         self.current_state = self._build_initial_state()
 
@@ -119,6 +130,63 @@ class SimulationEngine:
             raise ValueError("time_scale must be > 0.")
         with self._state_lock:
             self.time_scale = float(scale)
+
+    def update_tariff_config(self, config: SystemConfig) -> None:
+        """Update tariff category/start_hour/custom tariffs on the live simulator."""
+        with self._state_lock:
+            self.config.tariff_category = config.tariff_category
+            self.config.premises_flat_tariff_inr_per_kwh = config.premises_flat_tariff_inr_per_kwh
+            self.config.start_hour = config.start_hour
+            self.config.buy_tariffs = list(config.buy_tariffs) if config.buy_tariffs is not None else None
+            self.config.sell_tariffs = list(config.sell_tariffs) if config.sell_tariffs is not None else None
+            self.config.p2p_internal_price_per_kwh = config.p2p_internal_price_per_kwh
+
+    def _resolve_rates_for_hour(self, sim_hour: float) -> tuple[float, float, Dict[str, Any]]:
+        """
+        Return (import_rate_inr_kwh, export_rate_inr_kwh, tod_slot) for sim_hour.
+        Export rate remains strictly separate from the TNPDCL import tariff.
+        """
+        slot = get_tod_slot(sim_hour)
+        cond = slot["grid_condition"]
+
+        if self.config.buy_tariffs is not None and self.config.time_step_hours > 0:
+            step_idx = int(self.sim_elapsed_hours / self.config.time_step_hours) % len(self.config.buy_tariffs)
+            import_rate = float(self.config.buy_tariffs[step_idx])
+        elif self.config.tariff_category == TARIFF_CATEGORY_EXISTING_PREMISES:
+            import_rate = float(self.config.premises_flat_tariff_inr_per_kwh or 0.0)
+        else:
+            import_rate = float(slot["rate_inr_per_kwh"])
+
+        if self.config.sell_tariffs is not None and self.config.time_step_hours > 0:
+            step_idx = int(self.sim_elapsed_hours / self.config.time_step_hours) % len(self.config.sell_tariffs)
+            export_rate = float(self.config.sell_tariffs[step_idx])
+        else:
+            export_rate = float(TARIFF_EXPORT.get(cond, TARIFF["V2G_REVENUE"]))
+
+        return import_rate, export_rate, slot
+
+    def get_current_tariff_info(self) -> Dict[str, Any]:
+        """Return current simulation timestamp tariff, assumption rates, and cost totals."""
+        with self._state_lock:
+            sim_hour = (self.config.start_hour + self.sim_elapsed_hours) % 24.0
+            import_rate, export_rate, slot = self._resolve_rates_for_hour(sim_hour)
+            return {
+                "sim_hour": sim_hour,
+                "sim_elapsed_hours": self.sim_elapsed_hours,
+                "tariff_category": self.config.tariff_category,
+                "import_tariff_inr_per_kwh": import_rate,
+                "export_tariff_inr_per_kwh": export_rate,
+                "period_name": (
+                    "Premises-Specific Tariff"
+                    if self.config.tariff_category == TARIFF_CATEGORY_EXISTING_PREMISES
+                    else slot["period_name"]
+                ),
+                "grid_condition": slot["grid_condition"],
+                "cumulative_grid_import_kwh": self.cumulative_grid_import_kwh,
+                "cumulative_grid_export_kwh": self.cumulative_grid_export_kwh,
+                "cumulative_grid_import_cost_inr": self.cumulative_grid_import_cost_inr,
+                "cumulative_grid_export_revenue_inr": self.cumulative_grid_export_revenue_inr,
+            }
 
     def apply_optimizer_dispatch(
         self,
@@ -425,6 +493,21 @@ class SimulationEngine:
 
             update_ev(self.current_state.ev1, self.config.evs[0], self._ev1_connected, self._ev_power_setpoint_kw["EV1"])
             update_ev(self.current_state.ev2, self.config.evs[1], self._ev2_connected, self._ev_power_setpoint_kw["EV2"])
+
+            if dt_hours > 0.0:
+                sim_hour = (self.config.start_hour + self.sim_elapsed_hours) % 24.0
+                import_rate, export_rate, _ = self._resolve_rates_for_hour(sim_hour)
+                if not self.current_state.p2p_active:
+                    net_grid_kw = (self.current_state.ev1.power + self.current_state.ev2.power) / 1000.0
+                    if net_grid_kw > 0.0:
+                        imp_kwh = net_grid_kw * dt_hours
+                        self.cumulative_grid_import_kwh += imp_kwh
+                        self.cumulative_grid_import_cost_inr += import_rate * imp_kwh
+                    elif net_grid_kw < 0.0:
+                        exp_kwh = (-net_grid_kw) * dt_hours
+                        self.cumulative_grid_export_kwh += exp_kwh
+                        self.cumulative_grid_export_revenue_inr += export_rate * exp_kwh
+                self.sim_elapsed_hours += dt_hours
 
             st = self.current_state
             st.raw_packet = (

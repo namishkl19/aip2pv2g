@@ -12,8 +12,8 @@ Units:
   - Time step (Delta t): hours
   - SOC: % of battery_capacity_kwh
   - Efficiency: dimensionless in (0, 1]
-  - Tariffs & Degradation Cost: $/kWh
-  - Objective Value: $
+  - Tariffs & Degradation Cost: ₹/kWh
+  - Objective Value: ₹ (INR)
 """
 
 from dataclasses import dataclass, field
@@ -24,11 +24,15 @@ from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import csc_matrix
 
 from config.config import (
-    DEFAULT_GRID_CONDITION,
+    DEFAULT_TARIFF_CATEGORY,
     ENERGY_BALANCE_TOL_KWH,
     POWER_TOL_KW,
+    TARIFF_ORDER_NUMBER,
+    TARIFF_ORDER_SOURCE,
+    TARIFF_VALIDITY_PERIOD,
     SystemConfig,
-    build_default_tariffs,
+    build_tariffs_for_config,
+    calculate_monthly_fixed_or_demand_charge,
 )
 from optimizer.scenario_engine import Scenario, ScenarioEngine
 from optimizer.validator import (
@@ -49,7 +53,7 @@ class OptimizationResult:
     p2p_active: bool
     v2g_active: bool
 
-    # Summary horizon quantities (all energies in kWh, costs in $)
+    # Summary horizon quantities (all energies in kWh, costs in ₹)
     grid_import: float
     p2p_energy: float
     v2g_energy: float
@@ -67,13 +71,24 @@ class OptimizationResult:
     p2p_energy_received_kwh: float = 0.0
     p2p_loss_kwh: float = 0.0
     p2p_settlement_amount: float = 0.0
+    p2p_internal_price_per_kwh: Optional[float] = None
     grid_import_cost: float = 0.0
     grid_export_revenue: float = 0.0
     degradation_cost: float = 0.0
 
+    # Tariff metadata & separate monthly fixed/demand charge (not in MILP objective)
+    tariff_category: str = DEFAULT_TARIFF_CATEGORY
+    tariff_source: str = TARIFF_ORDER_SOURCE
+    tariff_order_number: str = TARIFF_ORDER_NUMBER
+    tariff_validity: str = TARIFF_VALIDITY_PERIOD
+    monthly_fixed_or_demand_charge_inr: float = 0.0
+    monthly_charge_description: str = ""
+
     # Fair uncontrolled grid-only baseline metrics
     baseline_feasible: bool = False
     baseline_cost: Optional[float] = None
+    baseline_grid_import_cost: Optional[float] = None
+    baseline_degradation_cost: Optional[float] = None
     cost_reduction_abs: Optional[float] = None
     cost_reduction_pct: Optional[float] = None
     baseline_grid_import_kwh: float = 0.0
@@ -150,7 +165,8 @@ def _simulate_uncontrolled_baseline(
     ]
     g2v_hist = [[0.0] * n, [0.0] * n]
     grid_imp_hist = [0.0] * n
-    total_cost = 0.0
+    grid_import_cost = 0.0
+    degradation_cost = 0.0
     feasible = True
 
     for t in range(n):
@@ -186,7 +202,7 @@ def _simulate_uncontrolled_baseline(
 
         step_imp = p_alloc[0] + p_alloc[1]
         grid_imp_hist[t] = step_imp
-        total_cost += buy_tariffs[t] * step_imp * dt
+        grid_import_cost += buy_tariffs[t] * step_imp * dt
 
         for i, ev in enumerate(config.evs):
             g2v_hist[i][t] = p_alloc[i]
@@ -194,7 +210,7 @@ def _simulate_uncontrolled_baseline(
                 ev.charge_efficiency * p_alloc[i] - p_drives[i][t] - p_auxs[i][t]
             )
             energies[i].append(e_next)
-            total_cost += ev.degradation_cost_per_kwh * p_alloc[i] * dt
+            degradation_cost += ev.degradation_cost_per_kwh * p_alloc[i] * dt
 
             e_min = (ev.min_soc_pct / 100.0) * ev.battery_capacity_kwh
             e_max = (ev.max_soc_pct / 100.0) * ev.battery_capacity_kwh
@@ -209,9 +225,12 @@ def _simulate_uncontrolled_baseline(
             if energies[i][t_dep] < e_target - ENERGY_BALANCE_TOL_KWH:
                 feasible = False
 
+    total_cost = grid_import_cost + degradation_cost
     return {
         "feasible": feasible,
         "cost": float(total_cost),
+        "grid_import_cost": float(grid_import_cost),
+        "degradation_cost": float(degradation_cost),
         "grid_import_kwh": float(sum(grid_imp_hist) * dt),
         "peak_import_kw": float(max(grid_imp_hist) if grid_imp_hist else 0.0),
     }
@@ -239,13 +258,7 @@ class MILPOptimizer:
 
         n = config.horizon_steps
         dt = config.time_step_hours
-        if config.buy_tariffs is not None and config.sell_tariffs is not None:
-            buy_tariffs = list(config.buy_tariffs)
-            sell_tariffs = list(config.sell_tariffs)
-        else:
-            def_buy, def_sell = build_default_tariffs(n, dt, config.start_hour)
-            buy_tariffs = list(config.buy_tariffs) if config.buy_tariffs is not None else def_buy
-            sell_tariffs = list(config.sell_tariffs) if config.sell_tariffs is not None else def_sell
+        buy_tariffs, sell_tariffs = build_tariffs_for_config(config)
 
         avails: List[List[int]] = []
         departures_list: List[List[int]] = []
@@ -600,17 +613,12 @@ class MILPOptimizer:
         rec_tot_kwh = float((np.sum(ev_schedules[0]["p2p_rec_kw"]) + np.sum(ev_schedules[1]["p2p_rec_kw"])) * dt)
         p2p_loss_kwh = max(0.0, sup_tot_kwh - rec_tot_kwh)
 
-        # Internal P2P settlement value (zero-sum at fleet level; reported for transparency)
+        # Internal P2P settlement value (zero-sum at fleet level; kept separate from
+        # TNPDCL grid import tariff and never added to the aggregate MILP objective)
         if config.p2p_internal_price_per_kwh is not None:
-            p2p_settlement = sup_tot_kwh * config.p2p_internal_price_per_kwh
+            p2p_settlement = sup_tot_kwh * float(config.p2p_internal_price_per_kwh)
         else:
-            # Midpoint between average buy and sell tariff over P2P active intervals
             p2p_settlement = 0.0
-            for t in range(n):
-                p2p_step = ev_schedules[0]["p2p_sup_kw"][t] + ev_schedules[1]["p2p_sup_kw"][t]
-                if p2p_step > POWER_TOL_KW:
-                    mid_price = 0.5 * (buy_tariffs[t] + sell_tariffs[t])
-                    p2p_settlement += mid_price * p2p_step * dt
 
         # First interval (t=0) dispatch commands
         def interval0_action(sched: Dict[str, List[float]]) -> tuple[str, float]:
@@ -652,15 +660,25 @@ class MILPOptimizer:
         timestamps_h = [round(t * dt, 4) for t in range(n + 1)]
 
         # Construct explanation summarizing actual schedule
+        monthly_info = calculate_monthly_fixed_or_demand_charge(
+            config.tariff_category,
+            config.grid_import_max_kw,
+        )
+        monthly_desc = (
+            f"{monthly_info['charge_type']} ({monthly_info['slab_label']}): "
+            f"₹{monthly_info['rate_inr_per_unit_month']:.2f}/{monthly_info['unit_label']}/month "
+            f"× {monthly_info['billing_units']:.2f} {monthly_info['unit_label']} = "
+            f"₹{monthly_info['monthly_charge_inr']:.2f}/month"
+        )
         exp_parts = [
-            f"MILP ({solver_status}) solved {n}x{dt:.2g}h horizon: "
-            f"net cost=${obj_val:.3f} (import=${grid_import_cost:.3f}, "
-            f"V2G rev=${grid_export_revenue:.3f}, deg=${deg_cost:.3f})."
+            f"MILP ({solver_status}) solved {n}x{dt:.2g}h horizon [{config.tariff_category}]: "
+            f"net cost=₹{obj_val:.2f} (import=₹{grid_import_cost:.2f}, "
+            f"V2G rev [assumed]=₹{grid_export_revenue:.2f}, deg=₹{deg_cost:.2f})."
         ]
         if baseline_cost is not None:
             exp_parts.append(
-                f"Baseline uncontrolled cost=${baseline_cost:.3f} -> "
-                f"savings=${red_abs:.3f} ({red_pct:.1f}%)."
+                f"Baseline uncontrolled cost=₹{baseline_cost:.2f} -> "
+                f"savings=₹{red_abs:.2f} ({red_pct:.1f}%)."
             )
         else:
             exp_parts.append("Uncontrolled baseline could not satisfy mobility/grid constraints without smart scheduling.")
@@ -690,11 +708,20 @@ class MILPOptimizer:
             p2p_energy_received_kwh=rec_tot_kwh,
             p2p_loss_kwh=p2p_loss_kwh,
             p2p_settlement_amount=p2p_settlement,
+            p2p_internal_price_per_kwh=config.p2p_internal_price_per_kwh,
             grid_import_cost=grid_import_cost,
             grid_export_revenue=grid_export_revenue,
             degradation_cost=deg_cost,
+            tariff_category=config.tariff_category,
+            tariff_source=TARIFF_ORDER_SOURCE,
+            tariff_order_number=TARIFF_ORDER_NUMBER,
+            tariff_validity=TARIFF_VALIDITY_PERIOD,
+            monthly_fixed_or_demand_charge_inr=monthly_info["monthly_charge_inr"],
+            monthly_charge_description=monthly_desc,
             baseline_feasible=baseline["feasible"],
             baseline_cost=baseline_cost,
+            baseline_grid_import_cost=baseline["grid_import_cost"] if baseline["feasible"] else None,
+            baseline_degradation_cost=baseline["degradation_cost"] if baseline["feasible"] else None,
             cost_reduction_abs=red_abs,
             cost_reduction_pct=red_pct,
             baseline_grid_import_kwh=baseline["grid_import_kwh"],
@@ -742,19 +769,6 @@ class MILPOptimizer:
         cfg = copy.deepcopy(base_config if base_config is not None else self.base_config)
         cfg.evs[0].initial_soc_pct = float(state.get("ev1_soc", cfg.evs[0].initial_soc_pct))
         cfg.evs[1].initial_soc_pct = float(state.get("ev2_soc", cfg.evs[1].initial_soc_pct))
-
-        grid_cond = state.get("grid_condition", DEFAULT_GRID_CONDITION)
-        if cfg.buy_tariffs is None or cfg.sell_tariffs is None:
-            buy, sell = build_default_tariffs(
-                cfg.horizon_steps,
-                cfg.time_step_hours,
-                cfg.start_hour,
-                current_grid_condition=grid_cond,
-            )
-            if cfg.buy_tariffs is None:
-                cfg.buy_tariffs = buy
-            if cfg.sell_tariffs is None:
-                cfg.sell_tariffs = sell
 
         if scenario is not None:
             eng = ScenarioEngine()

@@ -3,7 +3,8 @@ Streamlit dashboard UI components for connection controls, telemetry cards,
 MILP results, validation status, sensor health, and scenario controls.
 """
 
-from typing import Optional
+from typing import Any, Dict, Optional
+import pandas as pd
 import streamlit as st
 
 from config.config import (
@@ -16,9 +17,25 @@ from config.config import (
     SOC_MAX,
     SOC_MIN_OPERATIONAL,
     SOC_TARGET,
+    TARIFF,
+    TARIFF_CATEGORIES,
+    TARIFF_CATEGORY_EXISTING_PREMISES,
+    TARIFF_CATEGORY_HT_V,
+    TARIFF_CATEGORY_LT_VII,
+    TARIFF_EXPORT,
+    TARIFF_ORDER_DATE,
+    TARIFF_ORDER_NUMBER,
+    TARIFF_ORDER_SOURCE,
+    TARIFF_VALIDITY_PERIOD,
+    V2G_EXPORT_ASSUMPTION_NOTE,
     EVConfig,
     SystemConfig,
+    calculate_monthly_fixed_or_demand_charge,
+    get_tod_import_tariff,
+    get_tod_schedule_table,
+    get_tod_slot,
 )
+from dashboard.charts import render_tod_tariff_chart
 from hardware.arduino_protocol import ArduinoProtocol
 from hardware.data_models import HardwareState
 from optimizer.milp_optimizer import OptimizationResult
@@ -56,10 +73,45 @@ def render_sidebar(available_ports, connect_cb, disconnect_cb, mode_change_cb=No
     control_mode = st.sidebar.radio("Control", ["AUTO / MILP OPTIMIZATION", "LOCAL FALLBACK", "MANUAL DEMO"])
 
     st.sidebar.markdown("---")
-    st.sidebar.subheader("GRID CONDITION (t=0)")
-    grid_cond = st.sidebar.selectbox("Grid", ["OFFPEAK", "NORMAL", "PEAK"], index=1)
+    st.sidebar.subheader("TARIFF & TIME CONFIGURATION")
+    cat_options = [
+        TARIFF_CATEGORY_LT_VII,
+        TARIFF_CATEGORY_HT_V,
+        TARIFF_CATEGORY_EXISTING_PREMISES,
+    ]
+    tariff_category = st.sidebar.selectbox(
+        "Tariff Category",
+        cat_options,
+        format_func=lambda c: TARIFF_CATEGORIES[c]["name"],
+        index=0,
+    )
+    premises_tariff: Optional[float] = None
+    if tariff_category == TARIFF_CATEGORY_EXISTING_PREMISES:
+        premises_tariff = st.sidebar.number_input(
+            "Premises Import Tariff (₹/kWh)",
+            min_value=0.0,
+            max_value=50.0,
+            value=8.50,
+            step=0.25,
+            help="Per TNERC T.O. No. 7 of 2026 Sec. 3.1.7.3 & 3.2.18.3, existing premises use their own applicable tariff.",
+        )
 
-    with st.sidebar.expander("MILP Fleet Configuration"):
+    start_hour = st.sidebar.slider("Simulation Start Hour (0–23)", 0, 23, 0, step=1)
+    inspect_hour = st.sidebar.slider(
+        "Inspect Tariff at Hour (0.0–23.75)",
+        min_value=0.0,
+        max_value=23.75,
+        value=float(start_hour),
+        step=0.25,
+    )
+    grid_cond = st.sidebar.selectbox(
+        "Hardware Grid Signal (Serial Sync)",
+        ["OFFPEAK", "NORMAL", "PEAK"],
+        index=1,
+        help="Used for Arduino GRID command sync; MILP uses the TNERC ToD schedule by timestamp.",
+    )
+
+    with st.sidebar.expander("MILP Fleet & Pricing Assumptions"):
         ev1_cap = st.number_input("EV1 Capacity (kWh)", min_value=5.0, max_value=200.0, value=DEFAULT_BATTERY_CAPACITY_KWH, step=5.0)
         ev1_target = st.slider("EV1 Target SOC (%)", SOC_MIN_OPERATIONAL, SOC_MAX, SOC_TARGET, step=1.0)
         ev1_dep = st.slider("EV1 Departure Hour", 1.0, 24.0, 8.0, step=1.0)
@@ -69,11 +121,21 @@ def render_sidebar(available_ports, connect_cb, disconnect_cb, mode_change_cb=No
         grid_imp_max = st.number_input("Grid Import Limit (kW)", min_value=1.0, max_value=100.0, value=DEFAULT_GRID_IMPORT_MAX_KW, step=1.0)
         grid_exp_max = st.number_input("Grid Export Limit (kW)", min_value=0.0, max_value=100.0, value=DEFAULT_GRID_EXPORT_MAX_KW, step=1.0)
         p2p_max = st.number_input("P2P Power Limit (kW)", min_value=0.0, max_value=50.0, value=DEFAULT_P2P_MAX_POWER_KW, step=1.0)
+        use_custom_p2p_price = st.checkbox("Configure Internal P2P Settlement Price (Assumption)", value=False)
+        p2p_price: Optional[float] = None
+        if use_custom_p2p_price:
+            p2p_price = float(
+                st.number_input("P2P Settlement Price (₹/kWh, Assumption)", min_value=0.0, max_value=50.0, value=5.0, step=0.25)
+            )
 
         sys_cfg = SystemConfig(
+            start_hour=int(start_hour),
             grid_import_max_kw=float(grid_imp_max),
             grid_export_max_kw=float(grid_exp_max),
             p2p_max_power_kw=float(p2p_max),
+            tariff_category=tariff_category,
+            premises_flat_tariff_inr_per_kwh=float(premises_tariff) if premises_tariff is not None else None,
+            p2p_internal_price_per_kwh=p2p_price,
             evs=[
                 EVConfig(
                     ev_id="EV1",
@@ -96,7 +158,7 @@ def render_sidebar(available_ports, connect_cb, disconnect_cb, mode_change_cb=No
             ],
         )
 
-    return mode, control_mode, grid_cond, sys_cfg
+    return mode, control_mode, grid_cond, sys_cfg, float(inspect_hour)
 
 
 def render_top_status(
@@ -251,6 +313,92 @@ def render_scenario_controls(scenario_engine, send_cmd_cb=None, is_hardware_mode
             st.success("Scenario set to NORMAL")
 
 
+def render_tariff_overview(
+    sys_cfg: SystemConfig,
+    selected_hour: float,
+    sim_tariff_info: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Display official TNERC FY 2026-27 tariff metadata, schedule table, step chart, and current rate."""
+    st.subheader("ELECTRICITY TARIFF CONFIGURATION (TNPDCL / TNERC)")
+    cat_meta = TARIFF_CATEGORIES[sys_cfg.tariff_category]
+    monthly_info = calculate_monthly_fixed_or_demand_charge(
+        sys_cfg.tariff_category,
+        sys_cfg.grid_import_max_kw,
+    )
+
+    if sys_cfg.tariff_category == TARIFF_CATEGORY_EXISTING_PREMISES:
+        sel_rate = float(sys_cfg.premises_flat_tariff_inr_per_kwh or 0.0)
+        sel_period = "Premises-Specific Tariff"
+        sel_cond = "NORMAL"
+    else:
+        slot = get_tod_slot(selected_hour)
+        sel_rate = float(slot["rate_inr_per_kwh"])
+        sel_period = slot["period_name"]
+        sel_cond = slot["grid_condition"]
+
+    assumed_export_rate = float(TARIFF_EXPORT.get(sel_cond, TARIFF["V2G_REVENUE"]))
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Tariff Order", TARIFF_ORDER_NUMBER)
+    m2.metric("Validity Period", TARIFF_VALIDITY_PERIOD)
+    m3.metric(
+        f"Import Tariff @ {int(selected_hour):02d}:{int(round((selected_hour % 1) * 60)):02d}",
+        f"₹{sel_rate:.2f}/kWh",
+        delta=sel_period,
+        delta_color="off",
+    )
+    m4.metric(
+        "V2G Export Rate (Assumption)",
+        f"₹{assumed_export_rate:.2f}/kWh",
+        delta="Not TNPDCL official tariff",
+        delta_color="off",
+    )
+
+    st.caption(
+        f"**Source:** {TARIFF_ORDER_SOURCE} (dated {TARIFF_ORDER_DATE}) | "
+        f"**Category:** {cat_meta['name']} ({cat_meta['section']}) | "
+        f"**Facility Type:** {cat_meta['facility_type']} | "
+        f"**Separate Monthly {monthly_info['charge_type']} (Excluded from Hourly MILP):** "
+        f"₹{monthly_info['monthly_charge_inr']:.2f}/month "
+        f"(₹{monthly_info['rate_inr_per_unit_month']:.2f}/{monthly_info['unit_label']}/month, {monthly_info['slab_label']})"
+    )
+
+    if sim_tariff_info is not None:
+        st.caption(
+            f"**Live Simulation Clock:** {sim_tariff_info['sim_hour']:.2f} h | "
+            f"Active Import Rate: **₹{sim_tariff_info['import_tariff_inr_per_kwh']:.2f}/kWh** ({sim_tariff_info['period_name']}) | "
+            f"Cumulative Grid Import Cost: **₹{sim_tariff_info['cumulative_grid_import_cost_inr']:.2f}** | "
+            f"Cumulative V2G Export Revenue (Assumption): **₹{sim_tariff_info['cumulative_grid_export_revenue_inr']:.2f}**"
+        )
+
+    c_tbl, c_fig = st.columns([1, 1.4])
+    with c_tbl:
+        if sys_cfg.tariff_category == TARIFF_CATEGORY_EXISTING_PREMISES:
+            st.info(
+                f"Existing Premises mode active (Sections 3.1.7.3 & 3.2.18.3): using custom premises "
+                f"import rate **₹{sel_rate:.2f}/kWh** instead of dedicated EV station ToD rates."
+            )
+        else:
+            st.markdown("**Official Dedicated EV Station ToD Energy Charges (₹/kWh)**")
+            tod_df = pd.DataFrame(get_tod_schedule_table()).rename(
+                columns={
+                    "time_interval": "Time Interval",
+                    "rate_inr_per_kwh": "Energy Charge (₹/kWh)",
+                    "period_name": "Period",
+                    "grid_condition": "Tier",
+                }
+            )
+            st.dataframe(tod_df, use_container_width=True, hide_index=True)
+        st.caption(f"*{V2G_EXPORT_ASSUMPTION_NOTE}*")
+
+    with c_fig:
+        render_tod_tariff_chart(
+            selected_hour=selected_hour,
+            tariff_category=sys_cfg.tariff_category,
+            premises_flat_tariff=sys_cfg.premises_flat_tariff_inr_per_kwh,
+        )
+
+
 def render_ai_optimizer(opt_result: Optional[OptimizationResult]) -> None:
     st.subheader("MILP OPTIMIZATION ENGINE")
 
@@ -281,19 +429,34 @@ def render_ai_optimizer(opt_result: Optional[OptimizationResult]) -> None:
     c4.metric("V2G Active (t=0)", "YES" if opt_result.v2g_active else "NO")
 
     e1, e2, e3, e4 = st.columns(4)
-    e1.metric("Optimized Cost", f"${opt_result.objective_value:.3f}")
-    e2.metric("Baseline Cost", f"${opt_result.baseline_cost:.3f}" if opt_result.baseline_cost is not None else "N/A")
+    e1.metric("Total Economic Cost (MILP)", f"₹{opt_result.objective_value:.2f}")
+    e2.metric("Baseline Uncontrolled Cost", f"₹{opt_result.baseline_cost:.2f}" if opt_result.baseline_cost is not None else "N/A")
     e3.metric(
-        "Cost Savings",
-        f"${opt_result.cost_reduction_abs:.3f} ({opt_result.cost_reduction_pct:.1f}%)"
+        "Cost Savings vs Baseline",
+        f"₹{opt_result.cost_reduction_abs:.2f} ({opt_result.cost_reduction_pct:.1f}%)"
         if opt_result.cost_reduction_abs is not None else "N/A",
     )
     e4.metric("Energy Residual", f"{opt_result.energy_balance_residual_kwh:.2e} kWh")
+
+    b1, b2, b3, b4 = st.columns(4)
+    b1.metric("Grid Import Energy Cost", f"₹{opt_result.grid_import_cost:.2f}")
+    b2.metric("V2G Export Revenue (Assumption)", f"₹{opt_result.grid_export_revenue:.2f}")
+    p2p_sub = (
+        f"@ ₹{opt_result.p2p_internal_price_per_kwh:.2f}/kWh"
+        if opt_result.p2p_internal_price_per_kwh is not None
+        else "Unpriced (separate from TNPDCL)"
+    )
+    b3.metric("P2P Settlement (Zero-Sum)", f"₹{opt_result.p2p_settlement_amount:.2f}", delta=p2p_sub, delta_color="off")
+    b4.metric("Degradation Cost (Assumption)", f"₹{opt_result.degradation_cost:.2f}")
 
     h1, h2, h3, h4 = st.columns(4)
     h1.metric("Grid Import", f"{opt_result.grid_import_kwh:.2f} kWh (Peak {opt_result.grid_peak_import_kw:.2f} kW)")
     h2.metric("Grid Export (V2G)", f"{opt_result.grid_export_kwh:.2f} kWh")
     h3.metric("P2P Transferred", f"{opt_result.p2p_energy_supplied_kwh:.2f} kWh (Rx {opt_result.p2p_energy_received_kwh:.2f} kWh)")
-    h4.metric("Degradation Cost", f"${opt_result.degradation_cost:.3f}")
+    h4.metric("Monthly Fixed/Demand (Separate)", f"₹{opt_result.monthly_fixed_or_demand_charge_inr:.2f}/mo")
 
+    st.caption(
+        f"**Tariff Applied:** {opt_result.tariff_source} ({opt_result.tariff_validity}) | "
+        f"{opt_result.monthly_charge_description} *(excluded from hourly MILP objective)*."
+    )
     st.info(f"**MILP EXPLANATION & VALIDATION:**\n\n{opt_result.explanation}\n\n{opt_result.validation_report.summary()}")

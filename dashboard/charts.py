@@ -8,6 +8,13 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from config.config import (
+    DEFAULT_TARIFF_CATEGORY,
+    TARIFF_CATEGORY_EXISTING_PREMISES,
+    TARIFF_ORDER_NUMBER,
+    TARIFF_VALIDITY_PERIOD,
+    get_tod_import_tariff,
+)
 from hardware.data_models import HardwareState
 from optimizer.milp_optimizer import OptimizationResult
 
@@ -182,10 +189,10 @@ def render_optimization_charts(
             labels.insert(0, "Uncontrolled Baseline")
             values.insert(0, opt_result.baseline_cost)
             colors.insert(0, "#d62728")
-        fig_cost.add_trace(go.Bar(x=labels, y=values, marker_color=colors, text=[f"${v:.3f}" for v in values], textposition="auto"))
+        fig_cost.add_trace(go.Bar(x=labels, y=values, marker_color=colors, text=[f"₹{v:.2f}" for v in values], textposition="auto"))
         fig_cost.update_layout(
-            title="Baseline vs Optimized Operating Cost ($)",
-            yaxis_title="Total Cost ($)",
+            title="Baseline vs Optimized Operating Cost (₹)",
+            yaxis_title="Total Cost (₹)",
             margin=dict(l=20, r=20, t=40, b=20),
             height=300,
         )
@@ -222,8 +229,8 @@ def render_optimization_charts(
     with st.expander("Full Time-Indexed MILP Schedule Table"):
         sched_df = pd.DataFrame({
             "t_start_h": t_steps,
-            "buy_$/kWh": opt_result.buy_tariffs,
-            "sell_$/kWh": opt_result.sell_tariffs,
+            "buy_₹/kWh": opt_result.buy_tariffs,
+            "sell_assumption_₹/kWh": opt_result.sell_tariffs,
             "grid_imp_kW": [round(x, 3) for x in opt_result.grid_import_kw],
             "grid_exp_kW": [round(x, 3) for x in opt_result.grid_export_kw],
             "ev1_g2v_kW": [round(x, 3) for x in opt_result.ev1_schedule["g2v_kw"]],
@@ -247,20 +254,74 @@ def render_optimization_charts(
             fig_sc.add_trace(go.Bar(
                 x=scen_df["label"],
                 y=scen_df["optimized_cost"],
-                name="Optimized Cost ($)",
+                name="Optimized Cost (₹)",
                 marker_color="#2ca02c",
             ))
             fig_sc.add_trace(go.Bar(
                 x=scen_df["label"],
                 y=scen_df["baseline_cost"],
-                name="Baseline Cost ($)",
+                name="Baseline Cost (₹)",
                 marker_color="#d62728",
             ))
             fig_sc.update_layout(
-                title="Scenario Cost Comparison ($)",
-                yaxis_title="Cost ($)",
+                title="Scenario Cost Comparison (₹)",
+                yaxis_title="Cost (₹)",
                 barmode="group",
                 margin=dict(l=20, r=20, t=40, b=20),
                 height=280,
             )
             st.plotly_chart(fig_sc, use_container_width=True)
+
+
+def render_tod_tariff_chart(
+    selected_hour: float = 0.0,
+    tariff_category: str = DEFAULT_TARIFF_CATEGORY,
+    premises_flat_tariff: Optional[float] = None,
+) -> None:
+    """
+    Render a 24-hour step-wise Time-of-Day (ToD) import tariff chart (₹/kWh).
+    """
+    hours = list(range(25))
+    if tariff_category == TARIFF_CATEGORY_EXISTING_PREMISES and premises_flat_tariff is not None:
+        rates = [float(premises_flat_tariff)] * 25
+        trace_name = "Premises Tariff (Custom ₹/kWh)"
+        title_str = f"24-Hour Import Tariff Profile — Existing Premises (₹/kWh, {TARIFF_VALIDITY_PERIOD})"
+    else:
+        rates = [get_tod_import_tariff(h % 24) for h in range(24)]
+        rates.append(rates[-1])
+        trace_name = f"TNPDCL EV ToD Import Tariff ({TARIFF_ORDER_NUMBER})"
+        title_str = f"24-Hour TNPDCL EV Charging ToD Import Tariff (₹/kWh, {TARIFF_VALIDITY_PERIOD})"
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=hours,
+        y=rates,
+        mode="lines",
+        line=dict(shape="hv", color="#1f77b4", width=3),
+        fill="tozeroy",
+        fillcolor="rgba(31, 119, 180, 0.12)",
+        name=trace_name,
+    ))
+    sel_h = float(selected_hour) % 24.0
+    sel_rate = (
+        float(premises_flat_tariff)
+        if tariff_category == TARIFF_CATEGORY_EXISTING_PREMISES and premises_flat_tariff is not None
+        else get_tod_import_tariff(sel_h)
+    )
+    fig.add_trace(go.Scatter(
+        x=[sel_h],
+        y=[sel_rate],
+        mode="markers+text",
+        marker=dict(size=10, color="#d62728"),
+        text=[f"Selected {sel_h:04.1f}h: ₹{sel_rate:.2f}/kWh"],
+        textposition="top right",
+        name="Selected Interval Tariff",
+    ))
+    fig.update_layout(
+        title=title_str,
+        xaxis=dict(title="Hour of Day (00:00–24:00)", tickmode="linear", tick0=0, dtick=3, range=[0, 24]),
+        yaxis=dict(title="Import Energy Charge (₹/kWh)", rangemode="tozero"),
+        margin=dict(l=20, r=20, t=45, b=20),
+        height=300,
+    )
+    st.plotly_chart(fig, use_container_width=True)

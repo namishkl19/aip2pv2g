@@ -5,7 +5,12 @@ Main Streamlit application for the P2P + V2G EV Energy Management System.
 import time
 import streamlit as st
 
-from config.config import LOGGING_INTERVAL, STREAMLIT_REFRESH_INTERVAL
+from config.config import (
+    LOGGING_INTERVAL,
+    STREAMLIT_REFRESH_INTERVAL,
+    TARIFF_CATEGORY_EXISTING_PREMISES,
+    get_tod_import_tariff,
+)
 from dashboard.charts import render_live_charts, render_optimization_charts
 from dashboard.components import (
     render_ai_optimizer,
@@ -14,6 +19,7 @@ from dashboard.components import (
     render_scenario_controls,
     render_sensor_comm_status,
     render_sidebar,
+    render_tariff_overview,
     render_top_status,
 )
 from dashboard.power_flow import render_power_flow
@@ -106,12 +112,13 @@ def send_cmd(cmd: str, wait_ack: bool = True):
 
 
 available_ports = SerialManager.get_available_ports()
-mode, control_mode, grid_cond, sys_cfg = render_sidebar(
+mode, control_mode, grid_cond, sys_cfg, selected_hour = render_sidebar(
     available_ports,
     connect_to_system,
     disconnect_from_system,
     mode_change_cb=handle_mode_switch,
 )
+st.session_state.sim_engine.update_tariff_config(sys_cfg)
 
 # Handle control mode change releasing remote MILP lock
 if st.session_state.connected and st.session_state.prev_control_mode != control_mode:
@@ -172,9 +179,13 @@ with col_opt:
                 st.session_state.scenario_history.append({
                     "label": f"#{len(st.session_state.scenario_history) + 1} ({scen_name})",
                     "status": res.status,
+                    "tariff_category": res.tariff_category,
                     "optimized_cost": round(res.objective_value, 4),
                     "baseline_cost": round(res.baseline_cost, 4) if res.baseline_cost is not None else None,
                     "savings_%": round(res.cost_reduction_pct, 2) if res.cost_reduction_pct is not None else None,
+                    "import_cost_₹": round(res.grid_import_cost, 2),
+                    "v2g_rev_assumed_₹": round(res.grid_export_revenue, 2),
+                    "p2p_settlement_₹": round(res.p2p_settlement_amount, 2),
                     "grid_import_kWh": round(res.grid_import_kwh, 2),
                     "v2g_kWh": round(res.grid_export_kwh, 2),
                     "p2p_kWh": round(res.p2p_energy_supplied_kwh, 2),
@@ -233,6 +244,13 @@ with ev_and_flow_placeholder:
     render_ev_cards(current_state)
     st.markdown("---")
     render_power_flow(current_state)
+    st.markdown("---")
+    sim_tariff_info = (
+        st.session_state.sim_engine.get_current_tariff_info()
+        if (st.session_state.connected and not st.session_state.hardware_mode)
+        else None
+    )
+    render_tariff_overview(sys_cfg, selected_hour, sim_tariff_info=sim_tariff_info)
 
 st.markdown("---")
 if control_mode == "MANUAL DEMO":
@@ -246,10 +264,19 @@ if st.session_state.opt_result is not None:
     render_optimization_charts(st.session_state.opt_result, current_state, st.session_state.scenario_history)
 
 if st.session_state.connected:
+    active_import_tariff = (
+        float(sys_cfg.premises_flat_tariff_inr_per_kwh or 0.0)
+        if sys_cfg.tariff_category == TARIFF_CATEGORY_EXISTING_PREMISES
+        else get_tod_import_tariff(selected_hour)
+    )
+    if not st.session_state.hardware_mode:
+        active_import_tariff = st.session_state.sim_engine.get_current_tariff_info()["import_tariff_inr_per_kwh"]
     st.session_state.data_logger.log_state(
         current_state,
         st.session_state.opt_result,
         commanded_mode=control_mode,
+        current_import_tariff_inr_per_kwh=active_import_tariff,
+        tariff_category=sys_cfg.tariff_category,
     )
     st.markdown("---")
     render_live_charts(st.session_state.data_logger.get_history_df())

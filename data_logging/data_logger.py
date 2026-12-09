@@ -44,6 +44,11 @@ LOG_COLUMNS: List[str] = [
     "grid_import_kwh",
     "grid_export_kwh",
     "p2p_energy_kwh",
+    "tariff_category",
+    "import_tariff_inr_per_kwh",
+    "grid_import_cost_inr",
+    "grid_export_revenue_inr",
+    "p2p_settlement_inr",
     "operating_cost",
     "validation_passed",
     "emergency_active",
@@ -197,6 +202,8 @@ class DataLogger:
         commanded_mode: str = "",
         force: bool = False,
         timestamp: Optional[float] = None,
+        current_import_tariff_inr_per_kwh: Optional[float] = None,
+        tariff_category: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Log a fixed-schema record to memory and CSV if logging_interval_s has
@@ -237,6 +244,19 @@ class DataLogger:
             "grid_import_kwh": opt_result.grid_import_kwh if opt_result else None,
             "grid_export_kwh": opt_result.grid_export_kwh if opt_result else None,
             "p2p_energy_kwh": opt_result.p2p_energy_supplied_kwh if opt_result else None,
+            "tariff_category": (
+                tariff_category
+                if tariff_category is not None
+                else (opt_result.tariff_category if opt_result else None)
+            ),
+            "import_tariff_inr_per_kwh": (
+                current_import_tariff_inr_per_kwh
+                if current_import_tariff_inr_per_kwh is not None
+                else (opt_result.buy_tariffs[0] if opt_result and opt_result.buy_tariffs else None)
+            ),
+            "grid_import_cost_inr": opt_result.grid_import_cost if opt_result else None,
+            "grid_export_revenue_inr": opt_result.grid_export_revenue if opt_result else None,
+            "p2p_settlement_inr": opt_result.p2p_settlement_amount if opt_result else None,
             "operating_cost": opt_result.estimated_cost if opt_result else None,
             "validation_passed": opt_result.validation_passed if opt_result else None,
             "emergency_active": state.emergency_active,
